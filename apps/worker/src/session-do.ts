@@ -11,9 +11,11 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import {
+  BACKLOG_BYTES_LIMIT,
   BACKLOG_LIMIT,
   ERROR_CODES,
   GRACE_PERIOD_MS,
+  MSG_CT_MAX_BYTES,
   UNUSED_CODE_TTL_MS,
   b64ToBytes,
   type RelayedMsgFrame,
@@ -64,7 +66,9 @@ interface MsgRec {
 const META_KEY = "meta";
 const PUB_LEN = 32;
 const NONCE_LEN = 12;
-const MSG_CT_MAX = 8 * 1024 + 16; // 明文上限 8KB + GCM tag
+// 帧级密文上限 1MB（§5.8）：DO 只见密文，无法区分文本/图片消息，
+// 故只做帧级 DoS 防护；明文语义上限（文本 8KB / 图片消息 704KB）由客户端执行。
+const MSG_CT_MAX = MSG_CT_MAX_BYTES;
 
 function parseFrame(raw: string | ArrayBuffer): Record<string, unknown> | null {
   try {
@@ -93,6 +97,8 @@ export class SessionDO extends DurableObject<Env> {
 
   // 内存态：休眠/逐出即失（设计使然，§7.5）。恢复靠 meta + attachment。
   private backlog: Record<Role, MsgRec[]> = { admin: [], participant: [] };
+  /** backlog 每方向当前字节占用（b64 密文长度累计，§5.8 字节预算） */
+  private backlogBytes: Record<Role, number> = { admin: 0, participant: 0 };
   private ending = false;
 
   // ---------------- RPC 接口（Worker 调用） ----------------
@@ -494,10 +500,20 @@ export class SessionDO extends DurableObject<Env> {
     else meta.maxSentPart = seq;
     this.state.storage.put(META_KEY, meta);
 
-    // 密文只进内存 backlog（§7.2 零落盘）；超限丢弃最旧（§21：保留最近 500 条）
+    // 密文只进内存 backlog（§7.2 零落盘）；超条数上限（500 条）或字节预算
+    // （12MB/方向，图片消息会显著放大内存，§5.8）时丢弃最旧
+    const rec: MsgRec = { seq, nonce: frame.nonce as string, ct: frame.ct as string };
     const list = this.backlog[role];
-    list.push({ seq, nonce: frame.nonce as string, ct: frame.ct as string });
-    if (list.length > BACKLOG_LIMIT) list.splice(0, list.length - BACKLOG_LIMIT);
+    list.push(rec);
+    this.backlogBytes[role] += rec.ct.length + rec.nonce.length;
+    while (
+      list.length > BACKLOG_LIMIT ||
+      this.backlogBytes[role] > BACKLOG_BYTES_LIMIT
+    ) {
+      const dropped = list.shift();
+      if (!dropped) break;
+      this.backlogBytes[role] -= dropped.ct.length + dropped.nonce.length;
+    }
 
     // 中继给对端；对端离线 → 留在内存，重连时补发/计 lost
     const peerRole: Role = role === "admin" ? "participant" : "admin";
@@ -555,6 +571,7 @@ export class SessionDO extends DurableObject<Env> {
       }
     }
     this.backlog = { admin: [], participant: [] };
+    this.backlogBytes = { admin: 0, participant: 0 };
     this.state.storage.delete(META_KEY);
     this.state.storage.deleteAlarm();
     // 清注册表引用（管理员列表）；失败不影响全清（§7.2：引用不含内容）

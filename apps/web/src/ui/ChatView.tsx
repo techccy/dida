@@ -1,6 +1,6 @@
 /**
  * 聊天视图（管理员后台内嵌 / 对方聊天页共用）：
- * 消息列表 + 输入框 + 状态指示 + 剩余时间倒计时 + 信息包气泡（§3、§5.4）。
+ * 消息列表 + 输入框 + 图片发送（§5.8）+ 状态指示 + 剩余时间倒计时 + 信息包气泡（§3、§5.4）。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DidaClient, type ConnState } from "../ws/client";
@@ -18,8 +18,15 @@ import {
   type KeyPair,
 } from "../crypto/crypto";
 import Watermark, { deviceInfo } from "./Watermark";
+import {
+  disposePreparedImg,
+  ImageTooLargeError,
+  ImageUnsupportedError,
+  prepareImageFile,
+  type PreparedImg,
+} from "./image";
 import { wsUrl } from "../api";
-import type { Role, WatermarkConfig } from "@dida/shared";
+import type { ImgPayload, Role, WatermarkConfig } from "@dida/shared";
 import { MSG_MAX_BYTES } from "@dida/shared";
 
 interface Props {
@@ -48,6 +55,8 @@ interface ChatMsg {
   mine: boolean;
   /** 信息包（§5.4）：截断展示 + 一键复制全文 */
   packet?: boolean;
+  /** 图片消息（§5.8）：气泡内渲染缩略图，点击 lightbox 放大 */
+  img?: ImgPayload;
 }
 
 /** 信息包气泡截断预览：前 24 字符 + 省略号 */
@@ -75,6 +84,12 @@ export default function ChatView({
   const [tooLong, setTooLong] = useState(false);
   /** 信息包复制反馈：最近一次复制的消息下标 */
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  /** 图片消息（§5.8）：待发送图片（预览条）/ 处理中 / 错误提示 / lightbox 放大 */
+  const [pendingImg, setPendingImg] = useState<PreparedImg | null>(null);
+  const [imgBusy, setImgBusy] = useState(false);
+  const [imgError, setImgError] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<ImgPayload | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   /**
    * 水印配置（§5.7）：undefined = 信号未到（渲染门控，缓冲消息）；
    * null = 明确未启用；对象 = 启用。管理员端恒 null（不显示水印、不门控）。
@@ -170,6 +185,7 @@ export default function ChatView({
             ts: m.ts,
             mine: false,
             packet: m.packet,
+            img: m.img,
           };
           // 渲染门控：水印信号未到前缓冲（内容等水印加载好再出现）
           if (role === "participant" && wmRef.current === undefined) {
@@ -216,6 +232,26 @@ export default function ChatView({
     };
   }, []);
 
+  // 组件卸载：回收待发送图片的 blob URL
+  const pendingImgRef = useRef<PreparedImg | null>(null);
+  pendingImgRef.current = pendingImg;
+  useEffect(
+    () => () => {
+      disposePreparedImg(pendingImgRef.current);
+    },
+    [],
+  );
+
+  // lightbox：Esc 关闭
+  useEffect(() => {
+    if (!lightbox) return;
+    const h = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightbox(null);
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [lightbox]);
+
   // 滚动到底
   useEffect(() => {
     messagesRef.current?.scrollTo({ top: messagesRef.current.scrollHeight });
@@ -253,6 +289,75 @@ export default function ChatView({
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = window.setTimeout(() => setCopiedIdx(null), 1500);
     });
+  };
+
+  // ---------- 图片消息（§5.8） ----------
+
+  /** 文件/剪贴板图片 → 压缩管线 → 待发送预览条 */
+  const acceptImageFile = async (f: File | Blob) => {
+    if (!clientRef.current || state === "ended") return;
+    setImgBusy(true);
+    setImgError(null);
+    try {
+      const prepared = await prepareImageFile(f);
+      disposePreparedImg(pendingImg);
+      setPendingImg(prepared);
+    } catch (err) {
+      setImgError(
+        err instanceof ImageTooLargeError
+          ? "图片过大，压缩后仍超过 512KB，未加入"
+          : err instanceof ImageUnsupportedError
+            ? "不支持的图片格式，未加入"
+            : "图片处理失败，未加入",
+      );
+    } finally {
+      setImgBusy(false);
+    }
+  };
+
+  const onPickImage = () => fileInputRef.current?.click();
+
+  const onImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = ""; // 允许连续选择同一文件
+    if (f) void acceptImageFile(f);
+  };
+
+  const cancelPendingImg = () => {
+    disposePreparedImg(pendingImg);
+    setPendingImg(null);
+  };
+
+  /** 发送图片消息：输入框文字作为说明文字随图发出 */
+  const sendImage = async () => {
+    const p = pendingImg;
+    if (!p || !clientRef.current) return;
+    const caption = input.trim();
+    const ok = await clientRef.current.sendImage(
+      { mime: p.mime, data: p.data },
+      caption,
+    );
+    if (ok) {
+      const echo: ChatMsg = {
+        text: caption,
+        ts: Date.now(),
+        mine: true,
+        img: { mime: p.mime, data: p.data },
+      };
+      // 门控期间本方消息同样暂缓显示（与接收侧一致）
+      if (role === "participant" && wmRef.current === undefined) {
+        pendingRef.current.push(echo);
+      } else {
+        setMessages((prev) => [...prev, echo]);
+      }
+      setInput("");
+      setTooLong(false);
+      setImgError(null);
+      disposePreparedImg(p);
+      setPendingImg(null);
+    } else {
+      setImgError("图片消息发送失败（连接未就绪或超出上限）");
+    }
   };
 
   const statusText = (() => {
@@ -322,8 +427,27 @@ export default function ChatView({
             {state === "ready" ? "开始对话。" : "等待连接…"}
           </div>
         )}
-        {messages.map((m, i) =>
-          m.packet ? (
+        {messages.map((m, i) => {
+          if (m.img) {
+            return (
+              <div key={i} className={`msg image ${m.mine ? "mine" : "theirs"}`}>
+                <img
+                  className="bubble-img"
+                  src={`data:${m.img.mime};base64,${m.img.data}`}
+                  alt="图片消息"
+                  onClick={() => setLightbox(m.img ?? null)}
+                />
+                {m.text && <div className="caption">{m.text}</div>}
+                <span className="ts">
+                  {new Date(m.ts).toLocaleTimeString("zh-CN", {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}
+                </span>
+              </div>
+            );
+          }
+          return m.packet ? (
             <div key={i} className={`msg packet ${m.mine ? "mine" : "theirs"}`}>
               <div className="pk">📦 信息包</div>
               <div className="pv">{packetPreview(m.text)}</div>
@@ -350,8 +474,8 @@ export default function ChatView({
                 })}
               </span>
             </div>
-          ),
-        )}
+          );
+        })}
       </div>
 
       {state === "ended" && (
@@ -362,37 +486,87 @@ export default function ChatView({
 
       {state !== "ended" && (
         <div className="composer">
+          {imgBusy && (
+            <div className="img-pending">
+              <span className="info">正在处理图片…</span>
+            </div>
+          )}
+          {pendingImg && (
+            <div className="img-pending">
+              <img src={pendingImg.previewUrl} alt="待发送图片" />
+              <span className="info">图片已就绪（≤512KB）· 输入框文字将作为说明随图发送</span>
+              <button className="sm" onClick={cancelPendingImg}>
+                取消
+              </button>
+            </div>
+          )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            style={{ display: "none" }}
+            onChange={onImageFileChange}
+          />
           <div className="box">
+            <button
+              className="pic"
+              onClick={onPickImage}
+              disabled={imgBusy || state !== "ready"}
+              title="发送图片"
+            >
+              📷
+            </button>
             <textarea
               value={input}
               placeholder="输入消息…"
               onChange={(e) => setInput(e.target.value)}
+              onPaste={(e) => {
+                const item = Array.from(e.clipboardData?.items ?? []).find(
+                  (it) => it.type.startsWith("image/"),
+                );
+                const f = item?.getAsFile();
+                if (!f) return;
+                e.preventDefault();
+                void acceptImageFile(f);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
-                  void send();
+                  void (pendingImg ? sendImage() : send());
                 }
               }}
             />
-            {role === "admin" && (
+            {role === "admin" && !pendingImg && (
               <button onClick={() => void send(true)} disabled={!input.trim()}>
                 打包发送
               </button>
             )}
-            <button className="primary" onClick={() => void send()}>
-              发送
+            <button
+              className="primary"
+              onClick={() => void (pendingImg ? sendImage() : send())}
+            >
+              {pendingImg ? "发图片" : "发送"}
             </button>
           </div>
           <div className="meta">
             <span>消息端到端加密，服务端不留存</span>
-            <span>Enter 发送 · Shift+Enter 换行</span>
+            <span>Enter 发送 · Shift+Enter 换行 · 可粘贴/选择图片</span>
           </div>
         </div>
       )}
       {tooLong && <div className="banner" style={{ margin: "10px 20px 0" }}>单条消息超过 8KB 上限，未发送</div>}
+      {imgError && <div className="banner" style={{ margin: "10px 20px 0" }}>{imgError}</div>}
       {stateDetail && state === "error" && (
         <div className="banner" style={{ margin: "10px 20px 0" }}>
           连接错误：{stateDetail}
+        </div>
+      )}
+      {lightbox && (
+        <div className="lightbox" onClick={() => setLightbox(null)}>
+          <img
+            src={`data:${lightbox.mime};base64,${lightbox.data}`}
+            alt="图片查看"
+          />
         </div>
       )}
       {wmText && <Watermark text={wmText} />}

@@ -540,6 +540,74 @@ textarea {
   background: var(--d-accent-dim);
 }
 
+/* 图片消息气泡（§5.8）：缩略图 + 可选说明文字，点击 lightbox 放大 */
+.msg.image {
+  padding: 6px 6px 4px;
+}
+.msg.image .bubble-img {
+  display: block;
+  max-width: 260px;
+  max-height: 320px;
+  border-radius: var(--d-radius-sm);
+  cursor: zoom-in;
+}
+.msg.image .caption {
+  font-size: 14.5px;
+  padding: 5px 6px 1px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.msg.image .ts {
+  padding: 0 6px;
+}
+
+/* 待发送图片预览条 */
+.img-pending {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--d-border-strong);
+  border-radius: var(--d-radius-md);
+  background: var(--d-surface-2);
+}
+.img-pending img {
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.img-pending .info {
+  flex: 1;
+  font-size: 12.5px;
+  color: var(--d-text-muted);
+}
+.composer .box button.pic {
+  padding: 8px 10px;
+  font-size: 17px;
+  line-height: 1;
+}
+
+/* lightbox：全屏查看图片（点击任意处关闭，Esc 同） */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483640;
+  background: rgba(0, 0, 0, 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: zoom-out;
+  padding: 24px;
+}
+.lightbox img {
+  max-width: 94vw;
+  max-height: 92dvh;
+  border-radius: var(--d-radius-md);
+}
+
 .composer {
   padding: 14px 20px 18px;
   border-top: 1px solid var(--d-border);

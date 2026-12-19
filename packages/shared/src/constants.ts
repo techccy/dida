@@ -41,8 +41,39 @@ export const TTL_OPTIONS = [
 
 export type TtlOption = (typeof TTL_OPTIONS)[number];
 
-/** 单条消息明文上限 8KB（§5.3） */
+/** 单条消息明文上限 8KB（§5.3，纯文本消息） */
 export const MSG_MAX_BYTES = 8 * 1024;
+
+// ---------- 图片消息（§5.8）【决策 2026-12-19 新增】 ----------
+
+/**
+ * 图片二进制上限 512KB（§5.8）。
+ * ≤512KB 的图片原样发送（保留 GIF 动画）；超限由客户端压缩管线重编码至 ≤512KB。
+ * 512KB 为保守取值：CF Workers WS 单条上限已于 2025-10 提到 32 MiB，链路余量充足，
+ * 取 512KB 主要为 DO 内存/backlog 预算与移动端上传体验（§20）。
+ */
+export const IMG_MAX_BYTES = 512 * 1024;
+
+/** 图片消息明文 JSON 上限：img.b64（512KB×4/3 ≈ 699KB）+ 元数据/说明文字冗余 */
+export const MSG_IMG_MAX_BYTES = 704 * 1024;
+
+/** 图片 MIME 白名单（§5.8）：SVG 有脚本面，明确不放行 */
+export const IMG_MIMES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+] as const;
+
+/**
+ * 服务端帧级密文上限 1MB（§5.8）：DO 只见密文、无法区分文本/图片消息，
+ * 故只做帧级 DoS 防护；明文语义上限（文本 8KB / 图片消息 704KB）由客户端执行
+ * （E2EE 固有边界，恶意客户端可发帧级内任意密文，服务端照常中继）。
+ */
+export const MSG_CT_MAX_BYTES = 1024 * 1024;
+
+/** backlog 每方向字节预算（§5.8）：图片消息显著放大内存，超预算丢弃最旧（防 DO 128MB 内存被撑爆） */
+export const BACKLOG_BYTES_LIMIT = 12 * 1024 * 1024;
 
 // ---------- 提取包（§5.6）【决策 2026-10-24 新增】 ----------
 

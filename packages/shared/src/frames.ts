@@ -5,7 +5,7 @@
  *              peer-gone / end / error / pong
  *
  * 约定：
- * - 所有二进制字段均为 base64 字符串（公钥 32B / salt 32B / nonce 12B / 密文 ≤8KB+tag）。
+ * - 所有二进制字段均为 base64 字符串（公钥 32B / salt 32B / nonce 12B / 密文 ≤1MB，§5.8）。
  * - 凭证只出现在 WS 首帧，绝不出现在任何 URL。
  */
 import type { Role } from "./constants";

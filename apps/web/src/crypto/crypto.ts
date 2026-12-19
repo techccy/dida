@@ -10,7 +10,10 @@ import {
   EXTRACT_MAX_BYTES,
   AAD_PREFIX,
   MSG_MAX_BYTES,
+  MSG_IMG_MAX_BYTES,
+  isValidImgPayload,
   isValidWatermarkConfig,
+  type ImgPayload,
   type WatermarkConfig,
   type Role,
 } from "@dida/shared";
@@ -179,16 +182,22 @@ export interface PlainMessage {
    * 对象 = 启用水印并携带配置。非 null/合法形状按篡改丢弃。
    */
   wm?: WatermarkConfig | null;
+  /**
+   * 图片消息（§5.8）：字段存在即图片消息（text 可为空 = 无说明文字）。
+   * 形状校验与 packet/wm 同策略：非法形状按解密失败丢弃。
+   */
+  img?: ImgPayload;
 }
 
 /**
  * 加密一条消息。
- * 明文 = JSON 字节 {text, ts}；AAD = UTF8("dida/v1/" + fromRole)；nonce 12B 随机。
- * 超过 8KB 抛 MsgTooLargeError（前端据此拒发并提示）。
+ * 明文 = JSON 字节 {text, ts, packet?, wm?, img?}；AAD = UTF8("dida/v1/" + fromRole)；nonce 12B 随机。
+ * 上限（§5.3/§5.8）：纯文本消息 8KB；图片消息（img 字段存在）704KB。
+ * 超限抛 MsgTooLargeError（前端据此拒发并提示）。
  */
 export class MsgTooLargeError extends Error {
   constructor() {
-    super("消息超过 8KB 上限");
+    super("消息超过上限");
     this.name = "MsgTooLargeError";
   }
 }
@@ -199,7 +208,8 @@ export async function encryptMsg(
   fromRole: Role,
 ): Promise<{ nonce: string; ct: string }> {
   const plain = utf8Encode(JSON.stringify(msg));
-  if (plain.length > MSG_MAX_BYTES) throw new MsgTooLargeError();
+  const max = msg.img !== undefined ? MSG_IMG_MAX_BYTES : MSG_MAX_BYTES;
+  if (plain.length > max) throw new MsgTooLargeError();
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(
     await cryptoSubtle.encrypt(
@@ -247,6 +257,8 @@ export async function decryptMsg(
     if (obj.packet !== undefined && typeof obj.packet !== "boolean")
       throw new DecryptError();
     if (obj.wm !== undefined && !isValidWatermarkConfig(obj.wm))
+      throw new DecryptError();
+    if (obj.img !== undefined && !isValidImgPayload(obj.img))
       throw new DecryptError();
     return obj;
   } catch {

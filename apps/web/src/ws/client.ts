@@ -10,6 +10,7 @@
  */
 import {
   PING_INTERVAL_MS,
+  type ImgPayload,
   type OkFrame,
   type RelayedMsgFrame,
   type Role,
@@ -313,6 +314,14 @@ export class DidaClient {
     const plain: PlainMessage = { text, ts: Date.now() };
     if (packet) plain.packet = true;
     return this.sendPlain(plain);
+  }
+
+  /**
+   * 发送图片消息（§5.8）：img 须已经 prepareImageFile 管线（≤512KB、白名单 mime）。
+   * caption 为可选说明文字（随密文一起传输）。返回 false = 超限/未就绪未发。
+   */
+  async sendImage(img: ImgPayload, caption = ""): Promise<boolean> {
+    return this.sendPlain({ text: caption, ts: Date.now(), img });
   }
 
   /**

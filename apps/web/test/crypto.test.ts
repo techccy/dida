@@ -140,6 +140,85 @@ describe("encryptMsg / decryptMsg", () => {
   });
 });
 
+describe("图片消息（§5.8）", () => {
+  /** 绕过发送侧校验直接加密任意明文（模拟恶意/异常载荷进入解密层） */
+  async function encryptRaw(
+    key: CryptoKey,
+    plaintext: string,
+    fromRole: "admin" | "participant",
+  ) {
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv: nonce.slice().buffer,
+          additionalData: new TextEncoder().encode("dida/v1/" + fromRole),
+        },
+        key,
+        new TextEncoder().encode(plaintext),
+      ),
+    );
+    return { nonce: bytesToB64(nonce), ct: bytesToB64(ct) };
+  }
+
+  it("img payload 随明文往返：text 为说明文字", async () => {
+    const aSide = await deriveDirectionKeys(admin.privateKey, part.publicKey, SALT, "admin");
+    const bSide = await deriveDirectionKeys(part.privateKey, admin.publicKey, SALT, "participant");
+    const msg = {
+      text: "截图如下",
+      ts: 8,
+      img: { mime: "image/png", data: bytesToB64(new Uint8Array(1024).fill(7)) },
+    };
+    const { nonce, ct } = await encryptMsg(aSide.encKey, msg, "admin");
+    const out = await decryptMsg(bSide.decKey, "admin", nonce, ct);
+    expect(out.img).toEqual(msg.img);
+    expect(out.text).toBe("截图如下");
+  });
+
+  it("img-only 消息（text 为空）可正常往返", async () => {
+    const aSide = await deriveDirectionKeys(admin.privateKey, part.publicKey, SALT, "admin");
+    const bSide = await deriveDirectionKeys(part.privateKey, admin.publicKey, SALT, "participant");
+    const msg = { text: "", ts: 9, img: { mime: "image/jpeg", data: bytesToB64(new Uint8Array(16)) } };
+    const { nonce, ct } = await encryptMsg(aSide.encKey, msg, "admin");
+    const out = await decryptMsg(bSide.decKey, "admin", nonce, ct);
+    expect(out.img?.mime).toBe("image/jpeg");
+  });
+
+  it("图片消息走 704KB 上限：≤512KB 图片可发送", async () => {
+    const aSide = await deriveDirectionKeys(admin.privateKey, part.publicKey, SALT, "admin");
+    const bSide = await deriveDirectionKeys(part.privateKey, admin.publicKey, SALT, "participant");
+    // 512KB 图片 → b64 ≈ 699KB，纯文本 8KB 上限必拒、图片上限应放行
+    const msg = {
+      text: "",
+      ts: 10,
+      img: { mime: "image/png", data: bytesToB64(new Uint8Array(512 * 1024)) },
+    };
+    const { nonce, ct } = await encryptMsg(aSide.encKey, msg, "admin");
+    const out = await decryptMsg(bSide.decKey, "admin", nonce, ct);
+    expect(b64ToBytes(out.img!.data).length).toBe(512 * 1024);
+  });
+
+  it("img payload 形状非法 → 解密失败丢弃（与 packet/wm 同策略）", async () => {
+    const aSide = await deriveDirectionKeys(admin.privateKey, part.publicKey, SALT, "admin");
+    const bSide = await deriveDirectionKeys(part.privateKey, admin.publicKey, SALT, "participant");
+    // 直接构造非法明文加密（绕过 encryptMsg 的发送侧校验，模拟恶意/异常载荷）
+    const evil = JSON.stringify({
+      text: "",
+      ts: 11,
+      img: { mime: "image/svg+xml", data: bytesToB64(new Uint8Array(8)) },
+    });
+    const { nonce, ct } = await encryptRaw(aSide.encKey, evil, "admin");
+    await expect(decryptMsg(bSide.decKey, "admin", nonce, ct)).rejects.toThrow(DecryptError);
+  });
+
+  it("纯文本消息仍受 8KB 上限（图片上限不影响文本）", async () => {
+    const aSide = await deriveDirectionKeys(admin.privateKey, part.publicKey, SALT, "admin");
+    const big = { text: "a".repeat(8 * 1024 + 1), ts: 12 };
+    await expect(encryptMsg(aSide.encKey, big, "admin")).rejects.toThrow(MsgTooLargeError);
+  });
+});
+
 describe("提取包加解密（§5.6：码派生密钥）", () => {
   const CODE = "EABC12345";
   const SALT2 = crypto.getRandomValues(new Uint8Array(32));
